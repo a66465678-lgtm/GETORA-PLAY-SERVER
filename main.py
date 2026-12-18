@@ -108,6 +108,7 @@ def health():
 async def publish_app(
     authorization: str | None = Header(default=None),
     apk: UploadFile = File(...),
+    icon: UploadFile | None = File(None),
     packageName: str = Form(...),
     name: str = Form(...),
     description: str = Form(""),
@@ -127,6 +128,21 @@ async def publish_app(
         raise HTTPException(status_code=400, detail="Please upload an APK file")
 
     apk_data = await apk.read()
+    icon_data = None
+    icon_asset_name = None
+
+    if icon is not None and icon.filename:
+        icon_extension = os.path.splitext(icon.filename)[1].lower()
+        if icon_extension not in [".png", ".jpg", ".jpeg", ".webp"]:
+            raise HTTPException(status_code=400, detail="Icon must be PNG, JPG or WebP")
+
+        icon_data = await icon.read()
+        if not icon_data:
+            raise HTTPException(status_code=400, detail="Icon file is empty")
+        if len(icon_data) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Icon is larger than 10 MB")
+
+        icon_asset_name = f"{packageName}-icon{icon_extension}"
 
     if not apk_data:
         raise HTTPException(status_code=400, detail="APK file is empty")
@@ -152,7 +168,7 @@ async def publish_app(
         release_id = release["id"]
 
         for asset in release.get("assets", []):
-            if asset.get("name") == asset_name:
+            if asset.get("name") in [asset_name, icon_asset_name]:
                 github_request(
                     "DELETE",
                     f"{base_url}/assets/{asset['id']}"
@@ -201,6 +217,27 @@ async def publish_app(
 
     uploaded_asset = upload_response.json()
     apk_url = uploaded_asset["browser_download_url"]
+    final_icon_url = iconUrl
+
+    if icon_data is not None and icon_asset_name is not None:
+        icon_upload_response = requests.post(
+            upload_url,
+            params={"name": icon_asset_name},
+            headers={
+                **github_headers(),
+                "Content-Type": icon.content_type or "application/octet-stream",
+            },
+            data=icon_data,
+            timeout=120,
+        )
+
+        if not icon_upload_response.ok:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Icon upload failed: {icon_upload_response.text[:500]}"
+            )
+
+        final_icon_url = icon_upload_response.json()["browser_download_url"]
 
     database = get_database()
 
@@ -208,7 +245,7 @@ async def publish_app(
         "packageName": packageName,
         "name": name,
         "description": description,
-        "iconUrl": iconUrl,
+        "iconUrl": final_icon_url,
         "apkUrl": apk_url,
         "latestVersionName": latestVersionName,
         "latestVersionCode": latestVersionCode,
