@@ -1,0 +1,258 @@
+import os
+import json
+import re
+import requests
+
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+import firebase_admin
+from firebase_admin import credentials, auth, firestore
+
+app = FastAPI(title="GETORA PLAY API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+DEVELOPER_EMAIL = "a46074169@gmail.com"
+GITHUB_REPOSITORY = os.getenv(
+    "GITHUB_REPOSITORY",
+    "a66465678-lgtm/GETORA-PLAY"
+)
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
+
+
+def initialize_firebase():
+    if firebase_admin._apps:
+        return
+
+    service_account_json = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON")
+    if not service_account_json:
+        raise RuntimeError("Firebase service account is not configured")
+
+    credentials_data = json.loads(service_account_json)
+    credential = credentials.Certificate(credentials_data)
+    firebase_admin.initialize_app(credential)
+
+
+def get_database():
+    initialize_firebase()
+    return firestore.client()
+
+
+def verify_developer(authorization: str | None):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    token = authorization.split(" ", 1)[1]
+
+    try:
+        initialize_firebase()
+        decoded = auth.verify_id_token(token)
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid login token")
+
+    if decoded.get("email") != DEVELOPER_EMAIL:
+        raise HTTPException(status_code=403, detail="Developer access only")
+
+    return decoded
+
+
+def github_headers():
+    if not GITHUB_TOKEN:
+        raise HTTPException(status_code=500, detail="GitHub is not configured")
+
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def github_request(method, url, **kwargs):
+    response = requests.request(
+        method,
+        url,
+        headers=github_headers(),
+        timeout=120,
+        **kwargs
+    )
+
+    if not response.ok:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub error: {response.text[:500]}"
+        )
+
+    if response.content:
+        return response.json()
+
+    return {}
+
+
+def safe_package_name(package_name: str):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", package_name):
+        raise HTTPException(status_code=400, detail="Invalid package name")
+    return package_name
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "GETORA PLAY API"}
+
+
+@app.post("/publish")
+async def publish_app(
+    authorization: str | None = Header(default=None),
+    apk: UploadFile = File(...),
+    packageName: str = Form(...),
+    name: str = Form(...),
+    description: str = Form(""),
+    iconUrl: str = Form(""),
+    latestVersionName: str = Form(...),
+    latestVersionCode: int = Form(...),
+    releaseNotes: str = Form(""),
+):
+    verify_developer(authorization)
+
+    packageName = safe_package_name(packageName)
+
+    if latestVersionCode <= 0:
+        raise HTTPException(status_code=400, detail="Invalid version code")
+
+    if not apk.filename or not apk.filename.lower().endswith(".apk"):
+        raise HTTPException(status_code=400, detail="Please upload an APK file")
+
+    apk_data = await apk.read()
+
+    if not apk_data:
+        raise HTTPException(status_code=400, detail="APK file is empty")
+
+    if len(apk_data) > 200 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="APK is larger than 200 MB")
+
+    tag = f"{packageName}-v{latestVersionCode}"
+    asset_name = f"{packageName}-{latestVersionCode}.apk"
+
+    base_url = (
+        f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases"
+    )
+
+    releases = github_request("GET", base_url)
+
+    release = next(
+        (item for item in releases if item.get("tag_name") == tag),
+        None
+    )
+
+    if release:
+        release_id = release["id"]
+
+        for asset in release.get("assets", []):
+            if asset.get("name") == asset_name:
+                github_request(
+                    "DELETE",
+                    f"{base_url}/assets/{asset['id']}"
+                )
+
+        release = github_request(
+            "PATCH",
+            f"{base_url}/{release_id}",
+            json={
+                "name": f"{name} {latestVersionName}",
+                "body": releaseNotes,
+                "draft": False,
+                "prerelease": False,
+            },
+        )
+    else:
+        release = github_request(
+            "POST",
+            base_url,
+            json={
+                "tag_name": tag,
+                "name": f"{name} {latestVersionName}",
+                "body": releaseNotes,
+                "draft": False,
+                "prerelease": False,
+            },
+        )
+
+    upload_url = release["upload_url"].split("{", 1)[0]
+    upload_response = requests.post(
+        upload_url,
+        params={"name": asset_name},
+        headers={
+            **github_headers(),
+            "Content-Type": "application/vnd.android.package-archive",
+        },
+        data=apk_data,
+        timeout=300,
+    )
+
+    if not upload_response.ok:
+        raise HTTPException(
+            status_code=502,
+            detail=f"APK upload failed: {upload_response.text[:500]}"
+        )
+
+    uploaded_asset = upload_response.json()
+    apk_url = uploaded_asset["browser_download_url"]
+
+    database = get_database()
+
+    database.collection("apps").document(packageName).set({
+        "packageName": packageName,
+        "name": name,
+        "description": description,
+        "iconUrl": iconUrl,
+        "apkUrl": apk_url,
+        "latestVersionName": latestVersionName,
+        "latestVersionCode": latestVersionCode,
+        "releaseNotes": releaseNotes,
+        "publishedAt": firestore.SERVER_TIMESTAMP,
+        "isPublished": True,
+    })
+
+    return {
+        "success": True,
+        "message": "App published successfully",
+        "apkUrl": apk_url,
+        "packageName": packageName,
+    }
+
+
+@app.delete("/apps/{package_name}")
+def delete_app(
+    package_name: str,
+    authorization: str | None = Header(default=None),
+):
+    verify_developer(authorization)
+    package_name = safe_package_name(package_name)
+
+    base_url = (
+        f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases"
+    )
+
+    releases = github_request("GET", base_url)
+
+    for release in releases:
+        tag = release.get("tag_name", "")
+
+        if tag.startswith(f"{package_name}-v"):
+            github_request(
+                "DELETE",
+                f"{base_url}/{release['id']}"
+            )
+
+    database = get_database()
+    database.collection("apps").document(package_name).delete()
+
+    return {
+        "success": True,
+        "message": "App deleted",
+        "packageName": package_name,
+    }
