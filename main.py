@@ -268,34 +268,42 @@ async def publish_app(
     }
 
 
-@app.delete("/apps/{package_name}")
-def delete_app(
+@app.delete("/listings/{listing_type}/{package_name}")
+def delete_listing(
+    listing_type: str,
     package_name: str,
     authorization: str | None = Header(default=None),
 ):
     verify_developer(authorization)
     package_name = safe_package_name(package_name)
 
-    base_url = (
-        f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases"
-    )
+    if listing_type not in ("app", "game"):
+        raise HTTPException(status_code=400, detail="Invalid listing type")
 
+    base_url = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases"
     releases = github_request("GET", base_url)
+    tag_prefix = f"game-{package_name}-v" if listing_type == "game" else f"{package_name}-v"
 
     for release in releases:
         tag = release.get("tag_name", "")
-
-        if tag.startswith(f"{package_name}-v"):
-            github_request(
-                "DELETE",
-                f"{base_url}/{release['id']}"
-            )
+        if tag.startswith(tag_prefix):
+            github_request("DELETE", f"{base_url}/{release['id']}")
 
     database = get_database()
-    database.collection("apps").document(package_name).delete()
+    collection_name = "games" if listing_type == "game" else "apps"
+    database.collection(collection_name).document(package_name).delete()
 
     return {
         "success": True,
-        "message": "App deleted",
+        "message": "Game deleted" if listing_type == "game" else "App deleted",
+        "listingType": listing_type,
         "packageName": package_name,
     }
+
+
+@app.delete("/apps/{package_name}")
+def delete_app_legacy(
+    package_name: str,
+    authorization: str | None = Header(default=None),
+):
+    return delete_listing("app", package_name, authorization)
