@@ -117,6 +117,7 @@ async def publish_app(
     latestVersionCode: int = Form(...),
     releaseNotes: str = Form(""),
     listingType: str = Form("app"),
+    previousPackageName: str = Form(""),
 ):
     verify_developer(authorization)
 
@@ -264,6 +265,13 @@ async def publish_app(
         "publishedAt": firestore.SERVER_TIMESTAMP,
         "isPublished": True,
     })
+
+    # Если разработчик изменил идентификатор пакета, удаляем старую запись
+    # из той же категории после успешной публикации новой версии.
+    previousPackageName = previousPackageName.strip()
+    if previousPackageName and previousPackageName != packageName:
+        previousPackageName = safe_package_name(previousPackageName)
+        database.collection(target_collection).document(previousPackageName).delete()
 
     return {
         "success": True,
