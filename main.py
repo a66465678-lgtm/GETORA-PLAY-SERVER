@@ -130,7 +130,12 @@ async def publish_app(
     if not apk.filename or not apk.filename.lower().endswith(".apk"):
         raise HTTPException(status_code=400, detail="Please upload an APK file")
 
-    apk_data = await apk.read()
+    # Определяем размер APK без чтения всего файла в оперативную память.
+    await apk.seek(0)
+    apk.file.seek(0, os.SEEK_END)
+    apk_size = apk.file.tell()
+    apk.file.seek(0)
+
     icon_data = None
     icon_asset_name = None
 
@@ -147,11 +152,12 @@ async def publish_app(
 
         icon_asset_name = f"{packageName}-icon{icon_extension}"
 
-    if not apk_data:
+    if apk_size <= 0:
         raise HTTPException(status_code=400, detail="APK file is empty")
 
-    if len(apk_data) > 200 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="APK is larger than 200 MB")
+    # Лимит приложения — 1.5 GiB; GitHub Release assets имеют отдельные ограничения.
+    if apk_size > int(1.5 * 1024 * 1024 * 1024):
+        raise HTTPException(status_code=413, detail="APK is larger than 1.5 GB")
 
     tag_prefix = "game-" if listingType == "game" else ""
     tag = f"{tag_prefix}{packageName}-v{latestVersionCode}"
@@ -209,8 +215,8 @@ async def publish_app(
             **github_headers(),
             "Content-Type": "application/vnd.android.package-archive",
         },
-        data=apk_data,
-        timeout=300,
+        data=apk.file,
+        timeout=900,
     )
 
     if not upload_response.ok:
