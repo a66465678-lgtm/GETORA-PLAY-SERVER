@@ -116,10 +116,13 @@ async def publish_app(
     latestVersionName: str = Form(...),
     latestVersionCode: int = Form(...),
     releaseNotes: str = Form(""),
+    listingType: str = Form("app"),
 ):
     verify_developer(authorization)
 
     packageName = safe_package_name(packageName)
+    if listingType not in ("app", "game"):
+        raise HTTPException(status_code=400, detail="Invalid listing type")
 
     if latestVersionCode <= 0:
         raise HTTPException(status_code=400, detail="Invalid version code")
@@ -150,7 +153,8 @@ async def publish_app(
     if len(apk_data) > 200 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="APK is larger than 200 MB")
 
-    tag = f"{packageName}-v{latestVersionCode}"
+    tag_prefix = "game-" if listingType == "game" else ""
+    tag = f"{tag_prefix}{packageName}-v{latestVersionCode}"
     asset_name = f"{packageName}-{latestVersionCode}.apk"
 
     base_url = (
@@ -241,7 +245,8 @@ async def publish_app(
 
     database = get_database()
 
-    database.collection("apps").document(packageName).set({
+    target_collection = "games" if listingType == "game" else "apps"
+    database.collection(target_collection).document(packageName).set({
         "packageName": packageName,
         "name": name,
         "description": description,
@@ -256,7 +261,8 @@ async def publish_app(
 
     return {
         "success": True,
-        "message": "App published successfully",
+        "message": "Game published successfully" if listingType == "game" else "App published successfully",
+        "listingType": listingType,
         "apkUrl": apk_url,
         "packageName": packageName,
     }
